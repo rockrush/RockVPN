@@ -1,0 +1,41 @@
+# RVPN client configuration. Copy to client.conf and edit.
+dev         = rvpn
+transport   = tcp          # udp（默认）或 tcp；两端必须一致
+port        = 1024
+
+# IPv6 服务端示例（server 同时支持 IPv4 / IPv6 字面地址）：
+server      = 127.0.0.1
+
+# VPN gateway installed as the default route once authenticated.
+# A /32 route to the server itself is kept on the original gateway so the
+# tunnel traffic never gets routed back into the tunnel.
+gateway4    = 10.8.0.1
+
+# Requested virtual addresses (server may reassign)
+addr        = 10.8.0.5
+netmask     = 255.255.255.0
+addr6       = fd00:5256:504e::5
+prefix6     = 64
+
+mtu         = 1400
+keepalive   = 10           # seconds, 0 disables
+log_level   = 2
+
+# LZ4 压缩传输数据：yes 启用，no 关闭。两端都开启才双向压缩；
+# 关闭本端后仍能解对端发来的压缩包。
+compress    = no
+
+# Must match the server's password. Only a SHA-256 proof of
+# password + server challenge is transmitted, never the password itself.
+password    = change-me-please
+
+# ---------------- Packet format ----------------
+# Must match the server's [format] section.
+[format]
+magic           = RVPN
+version         = 1
+use_session     = yes
+use_seq         = yes
+use_ts          = no
+use_payload_len = yes
+little_endian   = yes

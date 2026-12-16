@@ -1,0 +1,451 @@
+/* RVPN client over UDP or TCP, with password authentication */
+#include "util.h"
+#include "tun.h"
+#include "config.h"
+#include "packet.h"
+#include "transport.h"
+#include "route.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BUF_SIZE TR_MAX_FRAME
+
+typedef enum { ST_INIT, ST_HELLO_SENT, ST_AUTH_SENT, ST_CONNECTED } cli_state_t;
+
+static tun_dev_t g_tun;
+static transport_t g_tr = { .fd = -1 };
+static tcp_stream_t g_tcp = { .fd = -1 };
+static uint32_t g_tx_seq = 0;
+static uint32_t g_session = 0;
+static cli_state_t g_state = ST_INIT;
+static uint8_t g_challenge[RVPN_CHALLENGE_LEN];
+static int g_mtu;
+static int g_exit_code = 0;
+static int g_link_down = 0;
+static time_t g_last_ack = 0;        /* last keepalive reply from the server */
+static cli_state_t g_warned_state = ST_CONNECTED;
+static volatile int g_stop = 0;
+
+/* Routes installed for the full tunnel, restored on exit. */
+typedef struct {
+	int active;
+	int server_route_added;	/* /32 route was installed (IPv4 server only) */
+	int orig_modified;	/* original default's metric was raised */
+	route4_t orig;		/* original default route */
+	route4_t server;	/* /32 route to VPN server via original gateway */
+	route4_t tunnel;	/* new default via VPN gateway */
+} route_state_t;
+static route_state_t g_routes;
+
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+/* (Re)open the underlying transport. */
+static int open_link(const vpn_config_t *cfg)
+{
+	tr_close(&g_tr);
+	tr_tcp_close(&g_tcp);
+	if (tr_client_open(&g_tr, cfg->server, cfg->port, tr_parse(cfg->transport)) < 0)
+		return -1;
+	if (g_tr.type == TR_TCP)
+		tr_tcp_init(&g_tcp, g_tr.fd);
+	return 0;
+}
+
+static int send_packet(const vpn_config_t *cfg, uint8_t type, const uint8_t *payload, size_t plen, int is_ipv6)
+{
+	static uint8_t buf[BUF_SIZE];
+	vpn_packet_t p;
+	memset(&p, 0, sizeof(p));
+	p.type = type;
+	p.session_id = g_session;
+	p.seq = g_tx_seq++;
+	p.ts = (uint64_t)time(NULL);
+	p.is_ipv6 = is_ipv6;
+	p.payload = (uint8_t *)payload;
+	p.payload_len = plen;
+	size_t outlen = 0;
+	p.compressed = cfg->compress;
+	if (packet_encode(&cfg->format, &p, buf, sizeof(buf), &outlen) < 0) return -1;
+	if (tr_client_send(&g_tr, &g_tcp, buf, outlen) < 0) {
+		if (g_tr.type == TR_TCP) g_link_down = 1;
+		return -1;
+	}
+	return 0;
+}
+
+static void send_hello(const vpn_config_t *cfg)
+{
+	hello_payload_t hp;
+	memset(&hp, 0, sizeof(hp));
+	uint32_t a4;
+	parse_ip(cfg->addr4, &a4, sizeof(a4));
+	hp.ipv4 = a4;				 /* already network byte order */
+	parse_ip(cfg->addr6, hp.ipv6, 16);
+	hp.mtu = htons((uint16_t)g_mtu);
+	if (send_packet(cfg, PKT_HELLO, (const uint8_t *)&hp, sizeof(hp), 0) < 0)
+		log_msg(LOG_WARN, "send HELLO failed");
+	else
+		log_msg(LOG_DEBUG, "HELLO sent");
+	g_state = ST_HELLO_SENT;
+}
+
+static void send_auth(const vpn_config_t *cfg)
+{
+	auth_payload_t ap;
+	auth_hash(cfg->password, g_challenge, sizeof(g_challenge), ap.hash);
+	if (send_packet(cfg, PKT_AUTH, (const uint8_t *)&ap, sizeof(ap), 0) < 0)
+		log_msg(LOG_WARN, "send AUTH failed");
+	else
+		log_msg(LOG_DEBUG, "authentication response sent");
+	g_state = ST_AUTH_SENT;
+}
+
+/* Apply addresses/MTU assigned by the server (AUTH_OK payload). */
+static void apply_assigned(vpn_config_t *cfg, const hello_payload_t *ack)
+{
+	uint32_t assigned4 = ack->ipv4;			  /* network order */
+	uint16_t mtu = ntohs(ack->mtu);
+
+	uint32_t cur4;
+	parse_ip(cfg->addr4, &cur4, sizeof(cur4));
+	if (assigned4 && assigned4 != cur4) {
+		uint32_t mask;
+		parse_ip(cfg->netmask4, &mask, sizeof(mask));
+		if (tun_set_ipv4(&g_tun, assigned4, mask) == 0) {
+			fmt_ip4(assigned4, cfg->addr4, sizeof(cfg->addr4));
+			log_msg(LOG_INFO, "server assigned IPv4 %s", cfg->addr4);
+		}
+	}
+	uint8_t cur6[16], assigned6[16];
+	parse_ip(cfg->addr6, cur6, 16);
+	memcpy(assigned6, ack->ipv6, 16);
+	if (memcmp(assigned6, cur6, 16) != 0 && (assigned6[0] || assigned6[1])) {
+		if (tun_set_ipv6(&g_tun, assigned6, cfg->prefix6) == 0) {
+			fmt_ip6(assigned6, cfg->addr6, sizeof(cfg->addr6));
+			log_msg(LOG_INFO, "server assigned IPv6 %s", cfg->addr6);
+		}
+	}
+	if (mtu && mtu != g_mtu) {
+		if (tun_set_mtu(&g_tun, mtu) == 0) {
+			g_mtu = mtu;
+			log_msg(LOG_INFO, "server set MTU %d", g_mtu);
+		}
+	}
+}
+
+/* Keep the path to the VPN server on the original gateway, then make the
+ * tunnel the default route. Everything is undone by restore_routes(). */
+static void setup_routes(const vpn_config_t *cfg)
+{
+	if (g_routes.active)
+		return;
+	if (!cfg->gateway4[0])	  /* empty = split tunneling, leave routes alone */
+		return;
+
+	route4_t orig;
+	int r = route4_get_default(&orig);
+	if (r != 0) {
+		log_msg(LOG_WARN, "no usable IPv4 default route found; not changing routes");
+		return;
+	}
+	uint32_t gw4;
+	if (parse_ip(cfg->gateway4, &gw4, sizeof(gw4)) != 4) {
+		log_msg(LOG_WARN, "bad gateway4 address; not changing routes");
+		return;
+	}
+	uint32_t server4 = 0;
+	int have_server4 = (parse_ip(cfg->server, &server4, sizeof(server4)) == 4);
+	if (!have_server4)
+		log_msg(LOG_DEBUG, "server is IPv6; IPv4 default route cannot hijack its path");
+
+	int tunidx = route4_ifindex(cfg->dev);
+	if (!tunidx) {
+		log_msg(LOG_WARN, "cannot find interface %s; not changing routes", cfg->dev);
+		return;
+	}
+
+	route4_t srv;
+	memset(&srv, 0, sizeof(srv));
+	if (have_server4) {
+		srv.dst = server4;
+		srv.prefixlen = 32;
+		srv.gw = orig.gw;
+		srv.oif = orig.oif;
+		srv.table = orig.table;
+		if (route4_add(&srv) < 0) {
+			log_msg(LOG_WARN, "cannot install /32 route to VPN server; not changing routes");
+			return;
+		}
+	}
+
+	route4_t tun;
+	memset(&tun, 0, sizeof(tun));
+	tun.gw = gw4;
+	tun.oif = tunidx;
+	tun.table = orig.table;
+	if (orig.metric > 1) {
+		tun.metric = orig.metric - 1;   /* original default stays as fallback */
+	} else {
+		/* Metric 0 cannot be beaten: raise the original default temporarily. */
+		route4_t raised = orig;
+		raised.metric = orig.metric + 100;
+		if (route4_replace(&raised) < 0) {
+			if (have_server4) route4_del(&srv);
+			log_msg(LOG_WARN, "cannot adjust original default route metric");
+			return;
+		}
+		g_routes.orig_modified = 1;
+	}
+	if (route4_add(&tun) < 0) {
+		if (have_server4) route4_del(&srv);
+		if (g_routes.orig_modified)
+			route4_replace(&orig);
+		g_routes.orig_modified = 0;
+		log_msg(LOG_WARN, "cannot install default route via VPN gateway");
+		return;
+	}
+
+	g_routes.orig = orig;
+	g_routes.server = srv;
+	g_routes.server_route_added = have_server4;
+	g_routes.tunnel = tun;
+	g_routes.active = 1;
+	if (have_server4) {
+		char a[64];
+		log_msg(LOG_INFO, "routes installed: %s via original gateway, default via %s dev %s",
+			fmt_ip4(server4, a, sizeof(a)), cfg->gateway4, cfg->dev);
+	} else {
+		log_msg(LOG_INFO, "routes installed: default via %s dev %s (IPv6 server path unchanged)",
+			cfg->gateway4, cfg->dev);
+	}
+}
+
+static void restore_routes(void)
+{
+	if (!g_routes.active)
+		return;
+	route4_del(&g_routes.tunnel);
+	if (g_routes.server_route_added)
+		route4_del(&g_routes.server);
+	if (g_routes.orig_modified)
+		route4_replace(&g_routes.orig);
+	g_routes.active = 0;
+	log_msg(LOG_INFO, "routes restored");
+}
+
+static void handle_hello_ack(vpn_config_t *cfg, const vpn_packet_t *p)
+{
+	if (g_state != ST_HELLO_SENT) {
+		log_msg(LOG_DEBUG, "unsolicited HELLO_ACK ignored");
+		return;
+	}
+	if (p->payload_len < sizeof(challenge_payload_t)) {
+		log_msg(LOG_WARN, "short HELLO_ACK");
+		return;
+	}
+	challenge_payload_t cp;
+	memcpy(&cp, p->payload, sizeof(cp));
+	memcpy(g_challenge, cp.challenge, sizeof(g_challenge));
+	log_msg(LOG_INFO, "server challenge received, authenticating...");
+	send_auth(cfg);
+}
+
+static void handle_auth_ok(vpn_config_t *cfg, const vpn_packet_t *p)
+{
+	if (p->payload_len < sizeof(hello_payload_t)) {
+		log_msg(LOG_WARN, "short AUTH_OK");
+		return;
+	}
+	hello_payload_t ack;
+	memcpy(&ack, p->payload, sizeof(ack));
+	apply_assigned(cfg, &ack);
+	if (g_state != ST_CONNECTED) {
+		g_state = ST_CONNECTED;
+		g_warned_state = ST_CONNECTED;
+		g_last_ack = time(NULL);
+		log_msg(LOG_INFO, "connected to VPN server (authenticated)");
+		setup_routes(cfg);
+	}
+}
+
+static void handle_auth_fail(const vpn_config_t *cfg)
+{
+	if (g_state == ST_AUTH_SENT) {
+		log_msg(LOG_ERROR, "authentication failed: check password");
+		g_exit_code = 2;
+		g_stop = 1;
+		return;
+	}
+	log_msg(LOG_INFO, "server requested re-authentication");
+	g_state = ST_INIT;
+	send_hello(cfg);
+}
+
+/* Returns 0 on success, -1 if the link was closed (TCP EOF/error). */
+static int handle_server(vpn_config_t *cfg)
+{
+	static uint8_t buf[BUF_SIZE];
+	size_t len = 0;
+	int r = tr_client_recv(&g_tr, &g_tcp, buf, sizeof(buf), &len);
+	if (r < 0) return -1;
+
+	vpn_packet_t p;
+	if (packet_decode(&cfg->format, buf, len, &p) < 0) {
+		log_msg(LOG_DEBUG, "decode failed (%zu bytes)", len);
+		return 0;
+	}
+	switch (p.type) {
+	case PKT_DATA:
+		if (write(g_tun.fd, p.payload, p.payload_len) < 0)
+			log_msg(LOG_ERROR, "TUN write: %s", strerror(errno));
+		break;
+	case PKT_HELLO_ACK:
+		handle_hello_ack(cfg, &p);
+		break;
+	case PKT_AUTH_OK:
+		handle_auth_ok(cfg, &p);
+		break;
+	case PKT_AUTH_FAIL:
+		handle_auth_fail(cfg);
+		break;
+	case PKT_KA_ACK:
+		if (g_state == ST_CONNECTED)
+			g_last_ack = time(NULL);
+		break;
+	default:
+		log_msg(LOG_DEBUG, "unhandled packet type %u", p.type);
+		break;
+	}
+	return 0;
+}
+
+static void handle_tun(const vpn_config_t *cfg)
+{
+	static uint8_t buf[BUF_SIZE];
+	ssize_t n = read(g_tun.fd, buf, sizeof(buf));
+	if (n <= 0) {
+		if (n < 0 && errno != EAGAIN) log_msg(LOG_ERROR, "TUN read: %s", strerror(errno));
+		return;
+	}
+	if (g_state != ST_CONNECTED || g_link_down) {
+		log_msg(LOG_DEBUG, "not connected, dropping outgoing packet");
+		return;
+	}
+	uint8_t dst[16]; size_t dlen = 0;
+	if (ip_dest(buf, (size_t)n, dst, &dlen) <= 0) {
+		log_msg(LOG_DEBUG, "non-IP packet from TUN");
+		return;
+	}
+	if (send_packet(cfg, PKT_DATA, buf, (size_t)n, dlen == 16) < 0)
+		log_msg(LOG_WARN, "send DATA failed");
+}
+
+int main(int argc, char **argv)
+{
+	const char *conf = (argc > 1) ? argv[1] : "client.conf";
+	vpn_config_t cfg;
+	config_defaults(&cfg, 0);
+	if (config_load(conf, &cfg, 0) < 0) return 1;
+
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	g_mtu = cfg.mtu;
+	g_session = (uint32_t)time(NULL) ^ (uint32_t)getpid();
+	tr_type_t type = tr_parse(cfg.transport);
+
+	if (tun_open(&g_tun, cfg.dev) < 0) return 1;
+	uint32_t a4, m4;
+	parse_ip(cfg.addr4, &a4, sizeof(a4));
+	parse_ip(cfg.netmask4, &m4, sizeof(m4));
+	if (tun_set_ipv4(&g_tun, a4, m4) < 0) return 1;
+	uint8_t a6[16];
+	parse_ip(cfg.addr6, a6, sizeof(a6));
+	if (tun_set_ipv6(&g_tun, a6, cfg.prefix6) < 0)
+		log_msg(LOG_WARN, "IPv6 setup failed (continuing with IPv4 only)");
+	if (tun_set_mtu(&g_tun, g_mtu) < 0) return 1;
+	if (tun_set_up(&g_tun) < 0) return 1;
+
+	if (open_link(&cfg) < 0) {
+		log_msg(LOG_ERROR, "cannot open %s connection to %s:%d", tr_name(type), cfg.server, cfg.port);
+		return 1;
+	}
+	log_msg(LOG_INFO, "connecting to %s:%d/%s (auth %s)", cfg.server, cfg.port, tr_name(type),
+		cfg.password[0] ? "enabled" : "disabled");
+	log_msg(LOG_INFO, "waiting for server challenge...");
+	send_hello(&cfg);
+
+	struct pollfd fds[2];
+	int retry_sec = cfg.keepalive > 0 ? cfg.keepalive : 5;
+	time_t last_action = time(NULL);
+	while (!g_stop) {
+		fds[0].fd = g_tun.fd; fds[0].events = POLLIN; fds[0].revents = 0;
+		fds[1].fd = g_tr.fd;  fds[1].events = POLLIN; fds[1].revents = 0;
+		int rc = poll(fds, 2, 1000);
+		if (rc < 0) {
+			if (errno == EINTR) continue;
+			log_msg(LOG_ERROR, "poll: %s", strerror(errno));
+			break;
+		}
+		if (fds[0].revents & POLLIN) handle_tun(&cfg);
+		if (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
+			if (handle_server(&cfg) < 0 && g_tr.type == TR_TCP)
+				g_link_down = 1;
+		}
+
+		if (g_link_down) {
+			if (open_link(&cfg) == 0) {
+				log_msg(LOG_INFO, "TCP connection re-established");
+				g_link_down = 0;
+				g_state = ST_INIT;
+				send_hello(&cfg);
+				last_action = time(NULL);
+			}
+			continue;
+		}
+		if (time(NULL) - last_action >= retry_sec) {
+			if (g_state == ST_CONNECTED) {
+				if (cfg.keepalive > 0) {
+					send_packet(&cfg, PKT_KEEPALIVE, NULL, 0, 0);
+					/* A TCP socket can stay ESTABLISHED after the path or peer
+					 * disappears. Require periodic replies, not just successful
+					 * writes, and rebuild the connection if they stop coming. */
+					if (g_last_ack && time(NULL) - g_last_ack >= retry_sec * 3) {
+						log_msg(LOG_WARN,
+								"no keepalive reply from server - reconnecting");
+						g_link_down = 1;
+					}
+				}
+			} else {
+				/* Make a stalled handshake obvious at the default log level. */
+				if (g_warned_state != g_state) {
+					if (g_state == ST_HELLO_SENT)
+						log_msg(LOG_WARN, "no HELLO_ACK from %s:%d/%s - check that the server "
+							"is running and that transport/port are identical on both ends",
+							cfg.server, cfg.port, tr_name(type));
+					else if (g_state == ST_AUTH_SENT)
+						log_msg(LOG_WARN, "no AUTH_OK from server - check that the passwords "
+							"and [format] settings match");
+					g_warned_state = g_state;
+				}
+				send_hello(&cfg);   /* restart handshake if a packet was lost */
+			}
+			last_action = time(NULL);
+		}
+	}
+
+	log_msg(LOG_INFO, "client shutting down");
+	restore_routes();
+	tr_close(&g_tr);
+	tr_tcp_close(&g_tcp);
+	tun_close(&g_tun);
+	return g_exit_code;
+}

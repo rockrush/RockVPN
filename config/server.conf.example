@@ -1,0 +1,41 @@
+# RVPN server configuration. Copy to server.conf and edit.
+
+dev         = rvpn
+transport   = tcp          # udp（默认）或 tcp；两端必须一致
+local       = 0.0.0.0
+port        = 1024
+
+# Virtual addresses on the tunnel interface
+addr        = 10.8.0.1
+netmask     = 255.255.255.0
+addr6       = fd00:5256:504e::1
+prefix6     = 64
+
+# IPv4 address pool handed out to clients
+pool_start  = 10.8.0.2
+pool_end    = 10.8.0.254
+
+# Tunnel MTU (payload IP packet max size). Must match on the client.
+mtu         = 1400
+log_level   = 2           # 0=error 1=warn 2=info 3=debug
+
+# LZ4 压缩传输数据：yes 启用，no 关闭。两端都开启才双向压缩；
+# 即使本端关闭，仍能解对端发来的压缩包（压缩标记在每个包里）。
+compress    = yes
+
+# Shared password for the handshake. The password itself is never sent on the
+# wire: the server sends a random challenge and verifies
+# SHA256(password || challenge). Leave empty to disable authentication.
+# Keep this file private: chmod 600 server.conf
+password    = change-me-please
+
+# ---------------- Packet format ----------------
+# Both peers must use compatible settings.
+[format]
+magic           = RVPN       # up to 8 ASCII bytes
+version         = 1
+use_session     = yes        # 4-byte session id
+use_seq         = yes        # 4-byte sequence number
+use_ts          = no         # 8-byte timestamp
+use_payload_len = yes        # 2-byte payload length
+little_endian   = yes         # no = network byte order (big endian)

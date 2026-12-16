@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# RVPN 服务端的 NAT / 转发规则。
+# 使用前按实际情况修改下面的 define（WAN_IF 是外网接口，TUN_IF 是 VPN 接口）。
+# 应用： sudo nft -f config/nat.nft
+# 撤销： sudo nft delete table inet rvpn
+
+define WAN_IF   = enp1s0
+define TUN_IF   = rvpn
+define VPN4_NET = 10.8.0.0/24
+define VPN6_NET = fd00:5256:504e::/64
+
+# 重复执行时先清空本表，不影响其他 table（幂等）。
+add table inet rvpn
+flush table inet rvpn
+
+table inet rvpn {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        # 允许隧道与外网之间、以及客户端之间的转发；
+        # 源地址转换在 postrouting 完成。
+        iifname $TUN_IF accept
+        oifname $TUN_IF accept
+    }
+
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname $WAN_IF ip  saddr $VPN4_NET masquerade
+        oifname $WAN_IF ip6 saddr $VPN6_NET masquerade
+    }
+}

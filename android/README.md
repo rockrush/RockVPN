@@ -1,0 +1,56 @@
+# RockVPN 安卓客户端
+
+基于上层目录 `client.c` 的协议实现，使用 Android 官方 `VpnService` API 建立 TUN 隧道。
+支持 UDP / TCP、密码挑战认证（SHA-256(password || challenge)）、可配置的包头格式、
+LZ4 压缩、保活/重连，以及全隧道 / 分流。
+
+**设置页面可配置 `config/client.conf.example` 中的参数（`dev` 除外，Android 上不处理也不显示）**，
+并支持粘贴 `client.conf` 内容导入、导出为 `client.conf` 文本。默认值就取自该示例文件。
+
+## 与 client.c 的对应关系
+
+| client.c / common | Android 实现 |
+| --- | --- |
+| `tun_open` / `tun_set_ipv4` / `tun_set_mtu` / 路由 | `RvpnVpnService.establishVpn()`（`VpnService.Builder`） |
+| `open_link` / `tr_client_send` / `tr_client_recv` | `RvpnVpnService.openLink()`、`sendFrame()`、`recvFrame()`（DatagramSocket / Socket，TCP 4 字节长度分帧） |
+| `send_hello` / `send_auth` / `handle_server` 状态机 | `RvpnVpnService.sendHello()` / `sendAuth()` / `handleServer()` |
+| `packet.c` 编解码、`[format]` | `PacketCodec.java`（字节序、session/seq/ts/payload_len 开关、IPv6/压缩标志） |
+| `util.c` 的 `auth_hash` | `Auth.java`（`MessageDigest SHA-256`） |
+| `LZ4` 压缩 | `Lz4.java`（LZ4 block 格式，兼容 liblz4） |
+| `config.c` / `client.conf.example` | `RvpnConfig.java` + `ConfigStore.java`（SharedPreferences） |
+| `client.c` 的 keepalive / 重连逻辑 | `RvpnVpnService.periodicWork()` |
+
+## 编译
+
+本机环境：Android Studio `/opt/Project/Downloads/android-studio/`，
+SDK `/opt/Project/Downloads/android-sdk/`（已在 `local.properties` 中配置）。
+
+```bash
+cd android-client
+./gradlew assembleDebug          # 输出 app/build/outputs/apk/debug/app-debug.apk
+```
+
+也可以直接用 Android Studio 打开 `android-client/` 目录后运行到手机/模拟器。
+
+## 使用
+
+1. 安装 APK，打开应用，点击「设置」：填写 server、port、transport、password、
+   虚拟地址、`[format]` 等；`transport` / `port` / `password` / `[format]` 必须与服务端一致。
+2. `gateway4` 留空 = 分流（只有 VPN 网段走隧道）；非空（如 `10.8.0.1`）= 全隧道。
+3. 返回主界面点击「连接 VPN」，系统弹窗中授权建立 VPN。主界面实时显示日志与状态。
+4. 需要粘贴配置时，在设置页点「导入配置」，把 `config/client.conf.example` 的内容贴进去，
+   点「解析并填充」，再点「保存」。
+
+## 平台差异与限制
+
+- 数据本身不加密（与 `client.c` 一致）；认证只是共享密码挑战-响应，勿用于公网敏感数据。
+- 配置项 `dev` 在 Android 上不处理也不在设置页显示；VPN 会话名固定为 `RockVPN`。
+- `VpnService.Builder` 建立后不能修改地址和 MTU，因此服务端在 `AUTH_OK` 中下发的地址/MTU
+  只记录到日志，不会重新配置接口；客户端发出的 `HELLO` 仍按配置请求地址。
+- Android 的 MTU 下限为 1280；配置的 `mtu` 低于该值时会提升到 1280。
+- 全隧道模式只接管 IPv4 默认路由（与 `client.c` 一致），IPv6 流量仍走本地网络；
+  DNS 使用隧道内的公共解析器 `1.1.1.1` / `8.8.8.8`，避免底层网络的私有 DNS
+  （如路由器或模拟器地址）经隧道后不可达，导致 Google Play 等应用无法访问。
+- 到服务端的流量不进入隧道：通过 `VpnService.protect(socket)` 实现，等价于 `client.c`
+  中「保留一条经原网关到服务端 /32 路由」的做法（API 33+ 还额外调用 `excludeRoute`）。
+- 需要通知权限（API 33+）才能在通知栏看到常驻隧道通知；未授予不影响 VPN 本身运行。

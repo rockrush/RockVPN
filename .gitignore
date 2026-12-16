@@ -1,0 +1,11 @@
+rvpn-server
+rvpn-client
+rvpn_test
+*.o
+
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/*.iml
+android/.idea/
