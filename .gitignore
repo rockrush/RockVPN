@@ -9,3 +9,4 @@ android/app/build/
 android/local.properties
 android/*.iml
 android/.idea/
+android/gradle/gradle-daemon-jvm.properties

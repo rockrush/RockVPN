@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/rtnetlink.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -43,6 +44,12 @@ typedef struct {
 	route4_t orig;		/* original default route */
 	route4_t server;	/* /32 route to VPN server via original gateway */
 	route4_t tunnel;	/* new default via VPN gateway */
+	int active6;
+	int server6_route_added;
+	int orig6_modified;
+	route6_t orig6;
+	route6_t server6;	/* /128 route to VPN server via original IPv6 gateway */
+	route6_t tunnel6;
 } route_state_t;
 static route_state_t g_routes;
 
@@ -167,7 +174,7 @@ static void setup_routes(const vpn_config_t *cfg)
 	if (!have_server4)
 		log_msg(LOG_DEBUG, "server is IPv6; IPv4 default route cannot hijack its path");
 
-	int tunidx = route4_ifindex(cfg->dev);
+	int tunidx = route_ifindex(cfg->dev);
 	if (!tunidx) {
 		log_msg(LOG_WARN, "cannot find interface %s; not changing routes", cfg->dev);
 		return;
@@ -239,7 +246,101 @@ static void restore_routes(void)
 	if (g_routes.orig_modified)
 		route4_replace(&g_routes.orig);
 	g_routes.active = 0;
-	log_msg(LOG_INFO, "routes restored");
+	log_msg(LOG_INFO, "IPv4 routes restored");
+}
+
+/* Same idea for IPv6: keep the server reachable on the old path, then make
+ * the tunnel the IPv6 default so global addresses work through the VPN. */
+static void setup_routes6(const vpn_config_t *cfg)
+{
+	if (g_routes.active6 || !cfg->gateway6[0])
+		return;
+
+	uint8_t gw6[16], srv6[16];
+	if (parse_ip(cfg->gateway6, gw6, 16) != 16) {
+		log_msg(LOG_WARN, "bad gateway6 address; not changing IPv6 routes");
+		return;
+	}
+	int have_server6 = (parse_ip(cfg->server, srv6, 16) == 16);
+	int tunidx = route_ifindex(cfg->dev);
+	if (!tunidx) {
+		log_msg(LOG_WARN, "cannot find interface %s; not changing IPv6 routes", cfg->dev);
+		return;
+	}
+
+	route6_t orig;
+	int got = route6_get_default(&orig);
+	if (got < 0) {
+		log_msg(LOG_WARN, "cannot read IPv6 default route; not changing IPv6 routes");
+		return;
+	}
+
+	route6_t srv;
+	memset(&srv, 0, sizeof(srv));
+	if (got == 0 && have_server6) {
+		memcpy(srv.dst, srv6, 16);
+		srv.prefixlen = 128;
+		memcpy(srv.gw, orig.gw, 16);
+		srv.oif = orig.oif;
+		srv.table = orig.table;
+		if (route6_add(&srv) < 0) {
+			log_msg(LOG_WARN, "cannot install /128 route to IPv6 server; not changing IPv6 routes");
+			return;
+		}
+	}
+
+	route6_t tun;
+	memset(&tun, 0, sizeof(tun));
+	memcpy(tun.gw, gw6, 16);
+	tun.oif = tunidx;
+	tun.table = got == 0 ? orig.table : (int)RT_TABLE_MAIN;
+	if (got != 0)
+		tun.metric = 1024;          /* match iproute2's default IPv6 metric */
+	if (got == 0 && orig.metric > 1) {
+		tun.metric = orig.metric - 1;
+	} else if (got == 0) {
+		route6_t raised = orig;
+		raised.metric = orig.metric + 100;
+		if (route6_replace(&raised) < 0) {
+			if (have_server6 && got == 0) route6_del(&srv);
+			log_msg(LOG_WARN, "cannot adjust IPv6 default route metric");
+			return;
+		}
+		g_routes.orig6_modified = 1;
+	}
+	if (route6_add(&tun) < 0) {
+		if (have_server6 && got == 0) route6_del(&srv);
+		if (g_routes.orig6_modified)
+			route6_replace(&orig);
+		g_routes.orig6_modified = 0;
+		log_msg(LOG_WARN, "cannot install IPv6 default route via VPN gateway");
+		return;
+	}
+
+	g_routes.orig6 = orig;
+	g_routes.server6 = srv;
+	g_routes.server6_route_added = (got == 0 && have_server6);
+	g_routes.tunnel6 = tun;
+	g_routes.active6 = 1;
+
+	char a[64] = "n/a";
+	if (g_routes.server6_route_added)
+		fmt_ip6(srv6, a, sizeof(a));
+	log_msg(LOG_INFO, "IPv6 routes installed: default via %s dev %s, server %s via original gateway",
+			cfg->gateway6, cfg->dev, a);
+}
+
+static void restore_routes6(void)
+{
+	if (!g_routes.active6)
+		return;
+	route6_del(&g_routes.tunnel6);
+	if (g_routes.server6_route_added)
+		route6_del(&g_routes.server6);
+	if (g_routes.orig6_modified)
+		route6_replace(&g_routes.orig6);
+	g_routes.active6 = 0;
+	log_msg(LOG_INFO, "IPv6 routes restored");
 }
 
 static void handle_hello_ack(vpn_config_t *cfg, const vpn_packet_t *p)
@@ -274,6 +375,7 @@ static void handle_auth_ok(vpn_config_t *cfg, const vpn_packet_t *p)
 		g_last_ack = time(NULL);
 		log_msg(LOG_INFO, "connected to VPN server (authenticated)");
 		setup_routes(cfg);
+		setup_routes6(cfg);
 	}
 }
 
@@ -443,6 +545,7 @@ int main(int argc, char **argv)
 	}
 
 	log_msg(LOG_INFO, "client shutting down");
+	restore_routes6();
 	restore_routes();
 	tr_close(&g_tr);
 	tr_tcp_close(&g_tcp);

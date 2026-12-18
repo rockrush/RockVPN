@@ -512,34 +512,41 @@ public class RvpnVpnService extends VpnService {
 		boolean haveIpv6 = a6 != null && (a6[0] != 0 || a6[1] != 0);
 		if (haveIpv6) b.addAddress(cfg.addr6, cfg.prefix6);
 
-		// Split tunnel always carries the VPN subnet; full tunnel adds the default route.
+		// Split tunnel always carries the VPN subnet; each address family gets its
+		// own default route when the matching gateway is set (as in client.c).
 		b.addRoute(network4(cfg.addr4, cfg.netmask4), cfg.prefix4);
 		if (haveIpv6) b.addRoute(network6(cfg.addr6, cfg.prefix6), cfg.prefix6);
-		if (cfg.isFullTunnel()) {
-			// Like client.c, only the IPv4 default route is hijacked. Do NOT route ::/0
-			// into the tunnel: many servers have no IPv6 upstream, which would break
-			// IPv6-preferring services such as Google Play.
+		boolean full4 = cfg.full4();
+		boolean full6 = cfg.full6();
+		if (full4) {
 			b.addRoute("0.0.0.0", 0);
 			// Without an explicit DNS server Android keeps using the underlying network's resolver
 			// (often a private LAN/emulator address) and sends those queries into the tunnel,
 			// where they cannot be reached. Use public resolvers reachable through the VPN instead.
 			b.addDnsServer("1.1.1.1");
 			b.addDnsServer("8.8.8.8");
-			// Equivalent of client.c's /32 route to the server via the original gateway:
-			// keep the encapsulated traffic out of the tunnel. protect() does the same.
-			if (Build.VERSION.SDK_INT >= 33) {
-				try {
-					InetAddress srv = InetAddress.getByName(cfg.server);
-					b.excludeRoute(new android.net.IpPrefix(srv, srv.getAddress().length * 8));
-				} catch (Exception e) { dlog(AppLog.WARN, "excludeRoute: %s", message(e)); }
-			}
+		}
+		if (full6) {
+			if (haveIpv6) b.addRoute("::", 0);
+			else dlog(AppLog.WARN, "gateway6 set but addr6 empty; IPv6 default route not added");
+		}
+		// Equivalent of client.c's /32 (or /128) route to the server via the original
+		// gateway: keep the encapsulated traffic out of the tunnel. protect() also does this.
+		if (Build.VERSION.SDK_INT >= 33) {
+			try {
+				InetAddress srv = InetAddress.getByName(cfg.server);
+				boolean v6 = srv.getAddress().length == 16;
+				if ((v6 && full6) || (!v6 && full4)) {
+					b.excludeRoute(new android.net.IpPrefix(srv, v6 ? 128 : 32));
+				}
+			} catch (Exception e) { dlog(AppLog.WARN, "excludeRoute: %s", message(e)); }
 		}
 
 		tunFd = b.establish();
 		tunIn = new FileInputStream(tunFd.getFileDescriptor());
 		tunOut = new FileOutputStream(tunFd.getFileDescriptor());
-		dlog(AppLog.INFO, "TUN established: %s/%d mtu %d routes %s",
-			cfg.addr4, cfg.prefix4, mtu, cfg.isFullTunnel() ? "full" : "split");
+		dlog(AppLog.INFO, "TUN established: %s/%d mtu %d routes v4=%s v6=%s",
+			cfg.addr4, cfg.prefix4, mtu, full4 ? "full" : "split", full6 ? "full" : "split");
 	}
 
 	private static String network4(String addr, String netmask) throws IOException {

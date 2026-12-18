@@ -24,7 +24,8 @@ typedef struct {
 	int  keepalive;		/* client: keepalive interval (s), 0 = off */
 	char password[128];	/* shared secret; empty on server disables auth */
 	int	 compress;	/* try LZ4 on outgoing payloads (0/1) */
-	char gateway4[64];	/* client: VPN gateway used as default route */
+	char gateway4[64];	/* client: VPN gateway used as IPv4 default route */
+	char gateway6[64];	/* client: VPN gateway used as IPv6 default route */
 
 	packet_format_t format;
 } vpn_config_t;

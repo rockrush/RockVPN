@@ -39,6 +39,7 @@ void config_defaults(vpn_config_t *c, int is_server)
 	strncpy(c->pool_start, "10.8.0.2", sizeof(c->pool_start) - 1);
 	strncpy(c->pool_end, "10.8.0.254", sizeof(c->pool_end) - 1);
 	strncpy(c->gateway4, "10.8.0.1", sizeof(c->gateway4) - 1);
+	strncpy(c->gateway6, "fd00:5256:504e::1", sizeof(c->gateway6) - 1);
 	c->keepalive = 10;
 	format_default(&c->format);
 }
@@ -139,6 +140,7 @@ int config_load(const char *path, vpn_config_t *c, int is_server)
 		else if (!strcmp(key, "keepalive")) c->keepalive = atoi(val);
 		else if (!strcmp(key, "password")) strncpy(c->password, val, sizeof(c->password) - 1);
 		else if (!strcmp(key, "gateway4")) strncpy(c->gateway4, val, sizeof(c->gateway4) - 1);
+		else if (!strcmp(key, "gateway6")) strncpy(c->gateway6, val, sizeof(c->gateway6) - 1);
 		else if (!strcmp(key, "compress")) c->compress = set_bool(val);
 		else log_msg(LOG_WARN, "%s:%d: unknown key '%s'", path, lineno, key);
 	}

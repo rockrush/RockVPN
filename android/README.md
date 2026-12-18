@@ -26,17 +26,18 @@ LZ4 压缩、保活/重连，以及全隧道 / 分流。
 SDK `/opt/Project/Downloads/android-sdk/`（已在 `local.properties` 中配置）。
 
 ```bash
-cd android-client
+cd android
 ./gradlew assembleDebug          # 输出 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-也可以直接用 Android Studio 打开 `android-client/` 目录后运行到手机/模拟器。
+也可以直接用 Android Studio 打开 `android/` 目录后运行到手机/模拟器。
 
 ## 使用
 
 1. 安装 APK，打开应用，点击「设置」：填写 server、port、transport、password、
    虚拟地址、`[format]` 等；`transport` / `port` / `password` / `[format]` 必须与服务端一致。
-2. `gateway4` 留空 = 分流（只有 VPN 网段走隧道）；非空（如 `10.8.0.1`）= 全隧道。
+2. `gateway4` / `gateway6` 分别控制 IPv4 / IPv6 默认路由：留空 = 该协议分流
+   （只有 VPN 网段走隧道）；非空（如 `10.8.0.1` / `fd00:5256:504e::1`）= 该协议全隧道。
 3. 返回主界面点击「连接 VPN」，系统弹窗中授权建立 VPN。主界面实时显示日志与状态。
 4. 需要粘贴配置时，在设置页点「导入配置」，把 `config/client.conf.example` 的内容贴进去，
    点「解析并填充」，再点「保存」。
@@ -48,9 +49,11 @@ cd android-client
 - `VpnService.Builder` 建立后不能修改地址和 MTU，因此服务端在 `AUTH_OK` 中下发的地址/MTU
   只记录到日志，不会重新配置接口；客户端发出的 `HELLO` 仍按配置请求地址。
 - Android 的 MTU 下限为 1280；配置的 `mtu` 低于该值时会提升到 1280。
-- 全隧道模式只接管 IPv4 默认路由（与 `client.c` 一致），IPv6 流量仍走本地网络；
-  DNS 使用隧道内的公共解析器 `1.1.1.1` / `8.8.8.8`，避免底层网络的私有 DNS
-  （如路由器或模拟器地址）经隧道后不可达，导致 Google Play 等应用无法访问。
+- 与修改后的 `client.c` 一致，全隧道分别安装 IPv4 (`0.0.0.0/0`) 和 IPv6 (`::/0`)
+  默认路由，对应的网关来自 `gateway4` / `gateway6`；两者都留空才是纯分流。
+  IPv4 全隧道时使用隧道内公共 DNS `1.1.1.1` / `8.8.8.8`，避免底层私有 DNS
+  （如路由器或模拟器地址）经隧道后不可达。
 - 到服务端的流量不进入隧道：通过 `VpnService.protect(socket)` 实现，等价于 `client.c`
-  中「保留一条经原网关到服务端 /32 路由」的做法（API 33+ 还额外调用 `excludeRoute`）。
+  中「保留一条经原网关到服务端 /32（或 /128）路由」的做法（API 33+ 还额外调用
+  `excludeRoute`，按服务端地址族排除）。
 - 需要通知权限（API 33+）才能在通知栏看到常驻隧道通知；未授予不影响 VPN 本身运行。

@@ -88,9 +88,9 @@ transport = udp    # 或 tcp
   server = ::1
   ```
 
-  也可写 ULA（如 `fd00:5256:504e::1`）或公网 IPv6。外层用 IPv6 时，客户端仍会
-  按 `gateway4` 安装 IPv4 默认路由；到 IPv6 服务端的路径不受影响（不再需要
-  IPv4 的 /32 主机路由）。
+  也可写 ULA（如 `fd00:5256:504e::1`）或公网 IPv6。外层用 IPv6 时，客户端会
+  单独添加一条到该 IPv6 服务端的 `/128` 路由（走原网关），再按 `gateway4` /
+  `gateway6` 安装 IPv4 / IPv6 默认路由，避免封装流量回流进隧道。
 
 ### 数据压缩（LZ4）
 
@@ -179,24 +179,29 @@ sudo nft 'add rule inet rvpn postrouting oifname enp1s0 ip6 saddr fd00:5256:504e
 
 ### 客户端路由（自动）
 
-客户端认证成功后会自动安装**全隧道**路由，无需手工执行 `ip route`：
+客户端认证成功后会自动安装 IPv4 **和 IPv6 全隧道**路由，无需手工执行 `ip route`：
 
-1. 读取原有默认路由的网关和出口接口；
-2. 添加 `<server>/32 via <原网关> dev <原接口>`，保证发往 VPN 服务端的封装流量
-   不会被送进隧道形成环路；
-3. 添加 `default via <gateway4> dev rvpn`，其中 `gateway4` 来自客户端配置
-   （默认 `10.8.0.1`，即服务端的隧道地址）。新默认路由的 metric 比原默认小 1，
-   原默认保留作为回退；若原默认 metric 为 0，则临时调高它并在退出时恢复。
+1. 读取原有 IPv4/IPv6 默认路由的网关和出口接口；
+2. 添加 `<server>/32`（或 IPv6 的 `/128`）`via <原网关> dev <原接口>`，保证发往
+   VPN 服务端的封装流量不会被送进隧道形成环路；
+3. 添加 `default via <gateway4> dev rvpn` 和 `default via <gateway6> dev rvpn`，
+   默认分别是 `10.8.0.1` 和 `fd00:5256:504e::1`（服务端的隧道地址）。新默认路由
+   metric 比原默认小 1，原默认保留作回退；若原默认 metric 为 0，则临时调高它并在
+   退出时恢复。
+
+> 因此像 `ping6 fd00:5256:504e::1`（隧道内地址）和 `ping6 <服务端公网 IPv6>`
+> 都会经隧道转发。若客户端原本没有 IPv6 默认路由，以前会报 `Network is
+> unreachable`，现在会安装经隧道的 IPv6 默认路由。
 
 退出时按相反顺序删除这些路由并恢复原状：
 
 ```bash
-ip route show default          # 查看当前默认路由
-ip route get <server-ip>       # 确认到服务端的路径仍走原网关
+ip route show default;      ip -6 route show default
+ip route get <server-ip>;   ip -6 route get <server-ipv6>
 ```
 
-若只想做分流（仅 VPN 网段走隧道），请不要使用自动全隧道：把客户端配置里的
-`gateway4` 留空可跳过默认路由改动，然后手工添加：
+若只想做分流（仅 VPN 网段走隧道），把客户端配置里的 `gateway4` 和 `gateway6`
+留空即可跳过默认路由改动，然后手工添加：
 
 ```bash
 sudo ip route  add 10.8.0.0/24 dev rvpn

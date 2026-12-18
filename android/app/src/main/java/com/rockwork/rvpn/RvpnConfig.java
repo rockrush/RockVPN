@@ -11,6 +11,7 @@ public final class RvpnConfig {
 	public int port = 80;			// 修改：服务器端口
 	public String server = "127.0.0.1";	// 修改：服务器地址
 	public String gateway4 = "10.8.0.1";
+	public String gateway6 = "fd00:5256:504e::1";
 
 	public String addr4 = "10.8.0.5";
 	public String netmask4 = "255.255.255.0";
@@ -41,9 +42,17 @@ public final class RvpnConfig {
 		return "tcp".equalsIgnoreCase(transport == null ? "" : transport.trim());
 	}
 
-	/* Empty gateway4 means split tunnelling */
-	public boolean isFullTunnel() {
+	/* Empty gateway means split tunnelling for that address family. */
+	public boolean full4() {
 		return gateway4 != null && !gateway4.trim().isEmpty();
+	}
+
+	public boolean full6() {
+		return gateway6 != null && !gateway6.trim().isEmpty();
+	}
+
+	public boolean isFullTunnel() {
+		return full4() || full6();
 	}
 
 	public int effectiveLogLevel() {
@@ -138,6 +147,7 @@ public final class RvpnConfig {
 				case "addr6": c.addr6 = val; break;
 				case "prefix6": c.prefix6 = parseInt(val, c.prefix6); break;
 				case "gateway4": c.gateway4 = val; break;
+				case "gateway6": c.gateway6 = val; break;
 				case "keepalive": c.keepalive = parseInt(val, c.keepalive); break;
 				case "password": c.password = val; break;
 				case "compress": c.compress = bool(val, c.compress); break;
@@ -163,6 +173,7 @@ public final class RvpnConfig {
 		s.append("port        = ").append(port).append('\n');
 		s.append("server      = ").append(server).append('\n');
 		s.append("gateway4    = ").append(gateway4).append("    # empty = split tunnel\n");
+		s.append("gateway6    = ").append(gateway6).append("    # empty = split tunnel\n");
 		s.append("addr        = ").append(addr4).append('\n');
 		s.append("netmask     = ").append(netmask4).append('\n');
 		s.append("addr6       = ").append(addr6).append('\n');
