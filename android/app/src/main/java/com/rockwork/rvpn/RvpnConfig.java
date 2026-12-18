@@ -59,10 +59,40 @@ public final class RvpnConfig {
 		return Math.max(0, Math.min(3, logLevel));
 	}
 
-	/** Keep netmask text and the derived prefix length in sync (like config_load()). */
-	public void applyNetmask(String mask) {
-		netmask4 = mask;
-		prefix4 = prefixFromNetmask(mask);
+	/** All addresses, prefixes and gateways come from the server's AUTH_OK. */
+	public void applyAssigned(PacketCodec.HelloAck a) {
+		if (a == null) return;
+		if (a.ipv4 != 0) {
+			addr4 = fmt4(a.ipv4);
+			netmask4 = fmt4(a.netmask4);
+			prefix4 = prefixOf(a.netmask4);
+		}
+		if (a.ipv6 != null && (a.ipv6[0] != 0 || a.ipv6[1] != 0)) {
+			addr6 = fmt6(a.ipv6);
+			prefix6 = a.prefix6;
+		} else {
+			addr6 = "";
+			prefix6 = 0;
+		}
+		gateway4 = a.gateway4 != 0 ? fmt4(a.gateway4) : "";
+		gateway6 = (a.gateway6[0] != 0 || a.gateway6[1] != 0) ? fmt6(a.gateway6) : "";
+		if (a.mtu > 0) mtu = a.mtu;
+	}
+
+	private static String fmt4(int v) {
+		return (v >>> 24) + "." + ((v >>> 16) & 0xff) + "." +
+				((v >>> 8) & 0xff) + "." + (v & 0xff);
+	}
+
+	private static String fmt6(byte[] a) {
+		try { return InetAddress.getByAddress(a).getHostAddress(); }
+		catch (UnknownHostException e) { return ""; }
+	}
+
+	private static int prefixOf(int mask) {
+		int p = 0;
+		for (int m = mask; (m & 0x80000000) != 0; m <<= 1) p++;
+		return p;
 	}
 
 	private static boolean bool(String v, boolean dflt) {
@@ -71,24 +101,6 @@ public final class RvpnConfig {
 		if (s.equals("yes") || s.equals("true") || s.equals("on") || s.equals("1")) return true;
 		if (s.equals("no") || s.equals("false") || s.equals("off") || s.equals("0")) return false;
 		return dflt;
-	}
-
-	private static int prefixFromNetmask(String mask) {
-		try {
-			byte[] b = InetAddress.getByName(mask.trim()).getAddress();
-			if (b.length != 4) return 24;
-			int p = 0;
-			for (byte x : b) {
-				int v = x & 0xff;
-				for (int bit = 7; bit >= 0; bit--) {
-					if ((v & (1 << bit)) != 0) p++;
-					else return p;
-				}
-			}
-			return p;
-		} catch (UnknownHostException e) {
-			return 24;
-		}
 	}
 
 	/* Parse the same key=value syntax (including [format] and inline comments) */
@@ -139,15 +151,6 @@ public final class RvpnConfig {
 				case "port": c.port = parseInt(val, c.port); break;
 				case "mtu": c.mtu = parseInt(val, c.mtu); break;
 				case "log_level": c.logLevel = parseInt(val, c.logLevel); break;
-				case "addr": c.addr4 = val; break;
-				case "netmask":
-					c.netmask4 = val;
-					c.prefix4 = prefixFromNetmask(val);
-					break;
-				case "addr6": c.addr6 = val; break;
-				case "prefix6": c.prefix6 = parseInt(val, c.prefix6); break;
-				case "gateway4": c.gateway4 = val; break;
-				case "gateway6": c.gateway6 = val; break;
 				case "keepalive": c.keepalive = parseInt(val, c.keepalive); break;
 				case "password": c.password = val; break;
 				case "compress": c.compress = bool(val, c.compress); break;
@@ -172,12 +175,6 @@ public final class RvpnConfig {
 		s.append("transport   = ").append(transport).append("          # udp or tcp\n");
 		s.append("port        = ").append(port).append('\n');
 		s.append("server      = ").append(server).append('\n');
-		s.append("gateway4    = ").append(gateway4).append("    # empty = split tunnel\n");
-		s.append("gateway6    = ").append(gateway6).append("    # empty = split tunnel\n");
-		s.append("addr        = ").append(addr4).append('\n');
-		s.append("netmask     = ").append(netmask4).append('\n');
-		s.append("addr6       = ").append(addr6).append('\n');
-		s.append("prefix6     = ").append(prefix6).append('\n');
 		s.append("mtu         = ").append(mtu).append('\n');
 		s.append("keepalive   = ").append(keepalive).append('\n');
 		s.append("log_level   = ").append(logLevel).append('\n');

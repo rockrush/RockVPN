@@ -1,4 +1,6 @@
 # RVPN client configuration. Copy to client.conf and edit.
+# Virtual addresses, netmask/prefix and VPN gateways are assigned by the
+# server in AUTH_OK and must NOT be configured here.
 dev         = rvpn
 transport   = tcp          # udp（默认）或 tcp；两端必须一致
 port        = 1024
@@ -6,23 +8,7 @@ port        = 1024
 # IPv6 服务端示例（server 同时支持 IPv4 / IPv6 字面地址）：
 server      = 127.0.0.1
 
-# VPN gateway installed as the default route once authenticated.
-# A /32 route to the server itself is kept on the original gateway so the
-# tunnel traffic never gets routed back into the tunnel.
-gateway4    = 10.8.0.1
-
-# IPv6 默认路由经隧道走这个网关（服务端的隧道 IPv6 地址）。
-# 同时会保留一条到 server 的 /128 路由走原网关，避免封装流量回流进隧道。
-# 留空则不修改 IPv6 路由。
-gateway6    = fd00:5256:504e::1
-
-# Requested virtual addresses (server may reassign)
-addr        = 10.8.0.5
-netmask     = 255.255.255.0
-addr6       = fd00:5256:504e::5
-prefix6     = 64
-
-mtu         = 1400
+mtu         = 1400         # 隧道内 IP 包大小；服务端可在 AUTH_OK 中覆盖
 keepalive   = 10           # seconds, 0 disables
 log_level   = 2
 

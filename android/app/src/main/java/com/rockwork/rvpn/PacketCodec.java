@@ -149,20 +149,29 @@ public final class PacketCodec {
 		return b.array();
 	}
 
-	/** HELLO payload (also AUTH_OK): ipv4, ipv6[16], mtu, reserved (network order). */
+	/** AUTH_OK: hello_payload_t followed by route_payload_t (all network order). */
 	public static final class HelloAck {
 		public int ipv4;
 		public byte[] ipv6 = new byte[16];
 		public int mtu;
+		public int gateway4;        /* 0 = IPv4 split tunnel */
+		public int netmask4;
+		public byte[] gateway6 = new byte[16]; /* all-zero = IPv6 split tunnel */
+		public int prefix6;
 	}
 
 	public static HelloAck parseHelloAck(byte[] p) {
-		if (p == null || p.length < 24) return null;
+		if (p == null || p.length < 24 + 28) return null;
 		ByteBuffer b = ByteBuffer.wrap(p).order(ByteOrder.BIG_ENDIAN);
 		HelloAck a = new HelloAck();
 		a.ipv4 = b.getInt();
 		b.get(a.ipv6);
 		a.mtu = b.getShort() & 0xffff;
+		b.getShort(); // reserved
+		a.gateway4 = b.getInt();
+		a.netmask4 = b.getInt();
+		b.get(a.gateway6);
+		a.prefix6 = b.get() & 0xff;
 		return a;
 	}
 
@@ -171,6 +180,7 @@ public final class PacketCodec {
 	}
 
 	public static int parseIpv4(String s) {
+		if (s == null || s.trim().isEmpty()) return 0;
 		try {
 			byte[] a = java.net.InetAddress.getByName(s).getAddress();
 			if (a.length != 4) return 0;

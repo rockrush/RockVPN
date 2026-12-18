@@ -89,6 +89,17 @@ typedef struct {
 	uint16_t reserved;
 } __attribute__((packed)) hello_payload_t;
 
+/* PKT_AUTH_OK appends this block after hello_payload_t so the client does not
+ * need to configure any local address, netmask or gateway: everything comes
+ * from the server. Multi-byte fields are in network byte order. */
+typedef struct {
+	uint32_t gateway4;		/* 0 = split tunnel (no IPv4 default route) */
+	uint32_t netmask4;
+	uint8_t  gateway6[16];	/* all-zero = no IPv6 default route */
+	uint8_t  prefix6;
+	uint8_t  reserved[3];
+} __attribute__((packed)) route_payload_t;
+
 /* PKT_HELLO_ACK: server challenge (S->C) */
 typedef struct {
 	uint8_t  challenge[16];

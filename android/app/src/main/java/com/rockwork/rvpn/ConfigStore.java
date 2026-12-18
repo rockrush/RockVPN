@@ -15,13 +15,6 @@ public final class ConfigStore {
 		c.transport = p.getString("transport", c.transport);
 		c.port = p.getInt("port", c.port);
 		c.server = p.getString("server", c.server);
-		c.gateway4 = p.getString("gateway4", c.gateway4);
-		c.gateway6 = p.getString("gateway6", c.gateway6);
-		c.addr4 = p.getString("addr4", c.addr4);
-		c.netmask4 = p.getString("netmask4", c.netmask4);
-		c.prefix4 = p.getInt("prefix4", c.prefix4);
-		c.addr6 = p.getString("addr6", c.addr6);
-		c.prefix6 = p.getInt("prefix6", c.prefix6);
 		c.mtu = p.getInt("mtu", c.mtu);
 		c.keepalive = p.getInt("keepalive", c.keepalive);
 		c.logLevel = p.getInt("log_level", c.logLevel);
@@ -42,13 +35,6 @@ public final class ConfigStore {
 		e.putString("transport", c.transport);
 		e.putInt("port", c.port);
 		e.putString("server", c.server);
-		e.putString("gateway4", c.gateway4);
-		e.putString("gateway6", c.gateway6);
-		e.putString("addr4", c.addr4);
-		e.putString("netmask4", c.netmask4);
-		e.putInt("prefix4", c.prefix4);
-		e.putString("addr6", c.addr6);
-		e.putInt("prefix6", c.prefix6);
 		e.putInt("mtu", c.mtu);
 		e.putInt("keepalive", c.keepalive);
 		e.putInt("log_level", c.logLevel);

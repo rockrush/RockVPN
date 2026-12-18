@@ -184,10 +184,10 @@ sudo nft 'add rule inet rvpn postrouting oifname enp1s0 ip6 saddr fd00:5256:504e
 1. 读取原有 IPv4/IPv6 默认路由的网关和出口接口；
 2. 添加 `<server>/32`（或 IPv6 的 `/128`）`via <原网关> dev <原接口>`，保证发往
    VPN 服务端的封装流量不会被送进隧道形成环路；
-3. 添加 `default via <gateway4> dev rvpn` 和 `default via <gateway6> dev rvpn`，
-   默认分别是 `10.8.0.1` 和 `fd00:5256:504e::1`（服务端的隧道地址）。新默认路由
-   metric 比原默认小 1，原默认保留作回退；若原默认 metric 为 0，则临时调高它并在
-   退出时恢复。
+3. 添加 `default via <gateway4> dev rvpn` 和 `default via <gateway6> dev rvpn`。
+   虚拟地址、掩码/前缀以及网关都由服务端在 `AUTH_OK` 中下发（`hello_payload_t` 后
+   追加 `route_payload_t`），**客户端配置里不再设置这些项**。新默认路由 metric 比
+   原默认小 1，原默认保留作回退；若原默认 metric 为 0，则临时调高它并在退出时恢复。
 
 > 因此像 `ping6 fd00:5256:504e::1`（隧道内地址）和 `ping6 <服务端公网 IPv6>`
 > 都会经隧道转发。若客户端原本没有 IPv6 默认路由，以前会报 `Network is
@@ -200,7 +200,7 @@ ip route show default;      ip -6 route show default
 ip route get <server-ip>;   ip -6 route get <server-ipv6>
 ```
 
-若只想做分流（仅 VPN 网段走隧道），把客户端配置里的 `gateway4` 和 `gateway6`
+若只想做分流（仅 VPN 网段走隧道），把**服务端**配置里的 `gateway4` 和 `gateway6`
 留空即可跳过默认路由改动，然后手工添加：
 
 ```bash
@@ -225,7 +225,7 @@ sudo ip -6 route add fd00:5256:504e::/64 dev rvpn
   |--- PKT_AUTH (32 字节 proof) ------------>|
   |                                          | 用配置密码算期望值，常量时间比较
   |                                          | 通过则分配地址、标记 authenticated
-  |<-- PKT_AUTH_OK (分配的 IPv4/IPv6/MTU) ---|
+  |<-- PKT_AUTH_OK (地址/掩码/前缀/MTU/网关) -|
   |                                          |
   |=== PKT_DATA (原始 IP 包) <==============>|
 ```

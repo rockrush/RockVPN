@@ -113,8 +113,10 @@ public class RvpnVpnService extends VpnService {
 	private void runTunnel() {
 		try {
 			session = (int) ((System.currentTimeMillis() / 1000) ^ android.os.Process.myPid());
-			establishVpn();
 
+			/* Connect and authenticate first: all local addresses, prefixes and
+			 * gateways arrive in AUTH_OK, so the TUN can only be created after
+			 * the server has assigned them. */
 			if (openLink() == 0) {
 				dlog(AppLog.INFO, "connecting to %s:%d/%s (auth %s)", cfg.server, cfg.port, cfg.isTcp() ? "tcp" : "udp",
 					cfg.password.isEmpty() ? "disabled" : "enabled");
@@ -124,9 +126,6 @@ public class RvpnVpnService extends VpnService {
 			} else {
 				VpnState.set(VpnState.CONNECTING, "无法连接服务端，正在重试");
 			}
-
-			tunThread = new Thread(this::runTunReader, "rvpn-tun");
-			tunThread.start();
 
 			lastAction = System.currentTimeMillis();
 			while (!stopped) {
@@ -236,7 +235,7 @@ public class RvpnVpnService extends VpnService {
 	/* ------------------------------------------------------------------ */
 	private void sendHello() {
 		try {
-			byte[] payload = PacketCodec.helloPayload(cfg.addr4, cfg.addr6, cfg.mtu);
+			byte[] payload = PacketCodec.helloPayload(null, null, cfg.mtu); // server assigns addresses
 			sendPacket(PacketCodec.PKT_HELLO, payload, false);
 			dlog(AppLog.DEBUG, "HELLO sent");
 		} catch (IOException e) {
@@ -264,6 +263,10 @@ public class RvpnVpnService extends VpnService {
 		}
 		switch (p.type) {
 			case PacketCodec.PKT_DATA:
+				if (tunOut == null) {
+					dlog(AppLog.DEBUG, "DATA received before TUN was established");
+					break;
+				}
 				try {
 					tunOut.write(p.payload);
 				} catch (IOException e) {
@@ -284,7 +287,7 @@ public class RvpnVpnService extends VpnService {
 				sendAuth();
 				break;
 			case PacketCodec.PKT_AUTH_OK:
-				if (p.payload.length < 24) {
+				if (PacketCodec.parseHelloAck(p.payload) == null) {
 					dlog(AppLog.WARN, "short AUTH_OK");
 					return;
 				}
@@ -316,23 +319,36 @@ public class RvpnVpnService extends VpnService {
 		}
 	}
 
-	/** AUTH_OK may carry addresses/MTU; Android's VpnService cannot change them after establish(). */
+	/** All VPN addresses/routes come from AUTH_OK, then the TUN is established. */
 	private void applyAssigned(PacketCodec.HelloAck ack) {
 		if (ack == null) return;
-		if (ack.ipv4 != 0) {
-			String a = fmtIp4(ack.ipv4);
-			if (!a.equals(cfg.addr4)) {
-				dlog(AppLog.INFO, "server assigned IPv4 %s (not reapplied: Android TUN is fixed)", a);
-				cfg.addr4 = a;
+		cfg.applyAssigned(ack);
+		dlog(AppLog.INFO, "server assigned IPv4 %s/%d, IPv6 %s/%d, MTU %d",
+				cfg.addr4, cfg.prefix4, cfg.addr6.isEmpty() ? "none" : cfg.addr6,
+				cfg.prefix6, cfg.mtu);
+		dlog(AppLog.INFO, "server gateways: IPv4 %s, IPv6 %s",
+				cfg.full4() ? cfg.gateway4 : "none", cfg.full6() ? cfg.gateway6 : "none");
+
+		if (tunFd == null) {
+			try {
+				establishVpn();
+				protectLink(); // now that a VPN exists, keep the tunnel socket outside it
+				tunThread = new Thread(this::runTunReader, "rvpn-tun");
+				tunThread.start();
+			} catch (IOException e) {
+				dlog(AppLog.ERROR, "cannot establish VPN: %s", message(e));
+				shutdown(VpnState.ERROR, "无法建立 VPN 接口");
 			}
+		} else {
+			dlog(AppLog.DEBUG, "re-auth completed; Android TUN addresses are fixed");
 		}
-		byte[] a6 = ack.ipv6;
-		if (a6 != null && (a6[0] != 0 || a6[1] != 0)) {
-			dlog(AppLog.INFO, "server assigned IPv6 (not reapplied: Android TUN is fixed)");
-		}
-		if (ack.mtu != 0 && ack.mtu != mtu) {
-			dlog(AppLog.INFO, "server set MTU %d (not reapplied: Android TUN is fixed)", ack.mtu);
-		}
+	}
+
+	private void protectLink() {
+		if (udp != null && !protect(udp))
+			dlog(AppLog.WARN, "protect(udp) failed");
+		if (tcp != null && !protect(tcp))
+			dlog(AppLog.WARN, "protect(tcp) failed");
 	}
 
 	private void handleTun(byte[] buf, int n) {

@@ -23,7 +23,6 @@ import android.widget.Toast;
 
 public class SettingsActivity extends Activity {
 	private EditText server, port, password;
-	private EditText addr4, netmask4, gateway4, gateway6, addr6, prefix6;
 	private EditText mtu, keepalive;
 	private Spinner transport, logLevel;
 	private Switch compress;
@@ -54,15 +53,6 @@ public class SettingsActivity extends Activity {
 		transport = addSpinner(form, "transport  传输协议", TRANSPORTS);
 		password = addEdit(form, "password  共享密码", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
 		note(form, "transport / port / password 必须与服务端一致。密码明文不上线，仅发送 SHA-256(密码||挑战)。");
-
-		section(form, " VPN 地址与路由 ");
-		addr4 = addEdit(form, "addr  虚拟 IPv4", "", InputType.TYPE_CLASS_TEXT);
-		netmask4 = addEdit(form, "netmask  IPv4 掩码", "", InputType.TYPE_CLASS_TEXT);
-		gateway4 = addEdit(form, "gateway4  IPv4 VPN 网关", "", InputType.TYPE_CLASS_TEXT);
-		gateway6 = addEdit(form, "gateway6  IPv6 VPN 网关", "", InputType.TYPE_CLASS_TEXT);
-		addr6 = addEdit(form, "addr6  虚拟 IPv6（可留空）", "", InputType.TYPE_CLASS_TEXT);
-		prefix6 = addEdit(form, "prefix6  IPv6 前缀长度", "", InputType.TYPE_CLASS_NUMBER);
-		note(form, "gateway4 / gateway6 留空 = 对应协议分流；非空（如 10.8.0.1 / fd00:5256:504e::1）= 全隧道。");
 
 		section(form, " 隧道参数 ");
 		mtu = addEdit(form, "mtu  隧道 MTU", "", InputType.TYPE_CLASS_NUMBER);
@@ -101,12 +91,6 @@ public class SettingsActivity extends Activity {
 		server.setText(c.server);
 		port.setText(String.valueOf(c.port));
 		password.setText(c.password);
-		addr4.setText(c.addr4);
-		netmask4.setText(c.netmask4);
-		gateway4.setText(c.gateway4);
-		gateway6.setText(c.gateway6);
-		addr6.setText(c.addr6);
-		prefix6.setText(String.valueOf(c.prefix6));
 		mtu.setText(String.valueOf(c.mtu));
 		keepalive.setText(String.valueOf(c.keepalive));
 		transport.setSelection(c.isTcp() ? 1 : 0);
@@ -128,13 +112,6 @@ public class SettingsActivity extends Activity {
 		c.port = number(port, c.port, "port");
 		c.transport = TRANSPORTS[Math.max(0, transport.getSelectedItemPosition())];
 		c.password = text(password, c.password);
-		c.addr4 = text(addr4, c.addr4);
-		c.netmask4 = text(netmask4, c.netmask4);
-		c.applyNetmask(c.netmask4);
-		c.gateway4 = text(gateway4, c.gateway4);
-		c.gateway6 = text(gateway6, c.gateway6);
-		c.addr6 = text(addr6, c.addr6);
-		c.prefix6 = number(prefix6, c.prefix6, "prefix6");
 		c.mtu = number(mtu, c.mtu, "mtu");
 		c.keepalive = number(keepalive, c.keepalive, "keepalive");
 		c.logLevel = logLevel.getSelectedItemPosition();

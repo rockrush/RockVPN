@@ -91,12 +91,9 @@ static int send_packet(const vpn_config_t *cfg, uint8_t type, const uint8_t *pay
 
 static void send_hello(const vpn_config_t *cfg)
 {
+	/* No requested addresses: the server assigns everything in AUTH_OK. */
 	hello_payload_t hp;
 	memset(&hp, 0, sizeof(hp));
-	uint32_t a4;
-	parse_ip(cfg->addr4, &a4, sizeof(a4));
-	hp.ipv4 = a4;				 /* already network byte order */
-	parse_ip(cfg->addr6, hp.ipv6, 16);
 	hp.mtu = htons((uint16_t)g_mtu);
 	if (send_packet(cfg, PKT_HELLO, (const uint8_t *)&hp, sizeof(hp), 0) < 0)
 		log_msg(LOG_WARN, "send HELLO failed");
@@ -116,31 +113,43 @@ static void send_auth(const vpn_config_t *cfg)
 	g_state = ST_AUTH_SENT;
 }
 
-/* Apply addresses/MTU assigned by the server (AUTH_OK payload). */
-static void apply_assigned(vpn_config_t *cfg, const hello_payload_t *ack)
+/* Apply everything the server sends in AUTH_OK: local addresses, MTU, and
+ * the gateways/prefixes used to install routes. The client config file does
+ * not carry any of this information. */
+static void apply_assigned(vpn_config_t *cfg, const hello_payload_t *ack,
+						   const route_payload_t *rp)
 {
 	uint32_t assigned4 = ack->ipv4;			  /* network order */
 	uint16_t mtu = ntohs(ack->mtu);
 
-	uint32_t cur4;
-	parse_ip(cfg->addr4, &cur4, sizeof(cur4));
-	if (assigned4 && assigned4 != cur4) {
-		uint32_t mask;
-		parse_ip(cfg->netmask4, &mask, sizeof(mask));
-		if (tun_set_ipv4(&g_tun, assigned4, mask) == 0) {
+	if (assigned4) {
+		if (tun_set_ipv4(&g_tun, assigned4, rp->netmask4) == 0) {
 			fmt_ip4(assigned4, cfg->addr4, sizeof(cfg->addr4));
-			log_msg(LOG_INFO, "server assigned IPv4 %s", cfg->addr4);
+			fmt_ip4(rp->netmask4, cfg->netmask4, sizeof(cfg->netmask4));
+			cfg->prefix4 = 0;
+			for (uint32_t m = ntohl(rp->netmask4); m & 0x80000000u; m <<= 1)
+				cfg->prefix4++;
+			log_msg(LOG_INFO, "server assigned IPv4 %s/%d", cfg->addr4, cfg->prefix4);
 		}
 	}
-	uint8_t cur6[16], assigned6[16];
-	parse_ip(cfg->addr6, cur6, 16);
-	memcpy(assigned6, ack->ipv6, 16);
-	if (memcmp(assigned6, cur6, 16) != 0 && (assigned6[0] || assigned6[1])) {
-		if (tun_set_ipv6(&g_tun, assigned6, cfg->prefix6) == 0) {
-			fmt_ip6(assigned6, cfg->addr6, sizeof(cfg->addr6));
-			log_msg(LOG_INFO, "server assigned IPv6 %s", cfg->addr6);
+	if (ack->ipv6[0] || ack->ipv6[1]) {
+		if (tun_set_ipv6(&g_tun, ack->ipv6, rp->prefix6) == 0) {
+			fmt_ip6(ack->ipv6, cfg->addr6, sizeof(cfg->addr6));
+			cfg->prefix6 = rp->prefix6;
+			log_msg(LOG_INFO, "server assigned IPv6 %s/%d", cfg->addr6, cfg->prefix6);
 		}
 	}
+
+	/* Empty gateway = split tunnel for that address family. */
+	if (rp->gateway4)
+		fmt_ip4(rp->gateway4, cfg->gateway4, sizeof(cfg->gateway4));
+	else
+		cfg->gateway4[0] = 0;
+	if (rp->gateway6[0] || rp->gateway6[1])
+		fmt_ip6(rp->gateway6, cfg->gateway6, sizeof(cfg->gateway6));
+	else
+		cfg->gateway6[0] = 0;
+
 	if (mtu && mtu != g_mtu) {
 		if (tun_set_mtu(&g_tun, mtu) == 0) {
 			g_mtu = mtu;
@@ -362,13 +371,15 @@ static void handle_hello_ack(vpn_config_t *cfg, const vpn_packet_t *p)
 
 static void handle_auth_ok(vpn_config_t *cfg, const vpn_packet_t *p)
 {
-	if (p->payload_len < sizeof(hello_payload_t)) {
+	if (p->payload_len < sizeof(hello_payload_t) + sizeof(route_payload_t)) {
 		log_msg(LOG_WARN, "short AUTH_OK");
 		return;
 	}
 	hello_payload_t ack;
+	route_payload_t rp;
 	memcpy(&ack, p->payload, sizeof(ack));
-	apply_assigned(cfg, &ack);
+	memcpy(&rp, p->payload + sizeof(ack), sizeof(rp));
+	apply_assigned(cfg, &ack, &rp);
 	if (g_state != ST_CONNECTED) {
 		g_state = ST_CONNECTED;
 		g_warned_state = ST_CONNECTED;

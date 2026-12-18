@@ -153,12 +153,20 @@ static int send_client(const vpn_config_t *cfg, client_t *c, uint8_t type, const
 
 static int send_auth_ok(const vpn_config_t *cfg, client_t *c)
 {
-	hello_payload_t ack;
-	memset(&ack, 0, sizeof(ack));
-	ack.ipv4 = htonl(c->vpn4);
-	memcpy(ack.ipv6, c->vpn6, 16);
-	ack.mtu = htons((uint16_t)g_mtu);
-	return send_client(cfg, c, PKT_AUTH_OK, (const uint8_t *)&ack, sizeof(ack));
+	/* Addresses, MTU and the VPN gateways/netmask/prefix all come from the
+	 * server configuration: the client does not configure any of them. */
+	uint8_t payload[sizeof(hello_payload_t) + sizeof(route_payload_t)];
+	hello_payload_t *ack = (hello_payload_t *)payload;
+	route_payload_t *rp = (route_payload_t *)(payload + sizeof(hello_payload_t));
+	memset(payload, 0, sizeof(payload));
+	ack->ipv4 = htonl(c->vpn4);
+	memcpy(ack->ipv6, c->vpn6, 16);
+	ack->mtu = htons((uint16_t)g_mtu);
+	parse_ip(cfg->addr4, &rp->gateway4, sizeof(rp->gateway4));
+	parse_ip(cfg->netmask4, &rp->netmask4, sizeof(rp->netmask4));
+	parse_ip(cfg->addr6, rp->gateway6, sizeof(rp->gateway6));
+	rp->prefix6 = (uint8_t)cfg->prefix6;
+	return send_client(cfg, c, PKT_AUTH_OK, payload, sizeof(payload));
 }
 
 static void send_auth_fail(const vpn_config_t *cfg, const struct sockaddr_in6 *peer, client_t *c)
