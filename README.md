@@ -193,6 +193,10 @@ sudo nft 'add rule inet rvpn postrouting oifname enp1s0 ip6 saddr fd00:5256:504e
 > 都会经隧道转发。若客户端原本没有 IPv6 默认路由，以前会报 `Network is
 > unreachable`，现在会安装经隧道的 IPv6 默认路由。
 
+认证成功后客户端还会把 `/etc/resolv.conf` 临时改为 `nameserver 8.8.8.8`
+（原文件或符号链接会备份为 `/etc/resolv.conf.rvpn-bak` /
+`/etc/resolv.conf.rvpn-link`），进程退出时自动恢复；若没有写权限则保留原 DNS 并记录警告。
+
 退出时按相反顺序删除这些路由并恢复原状：
 
 ```bash
